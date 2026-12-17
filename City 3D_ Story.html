@@ -1,0 +1,409 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>City 3D: Story</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#000;font-family:sans-serif;touch-action:none;user-select:none;-webkit-user-select:none}
+#rot{position:fixed;inset:0;background:#111;color:#fff;display:none;align-items:center;justify-content:center;font-size:20px;z-index:9;text-align:center}
+@media (orientation:portrait){#rot{display:flex}}
+#hud{position:fixed;top:10px;left:10px;color:#fff;font-size:14px;text-shadow:0 0 4px #000}
+#prompt{position:fixed;left:50%;bottom:32%;transform:translateX(-50%);color:#fff;background:rgba(0,0,0,.6);padding:8px 14px;border-radius:8px;display:none}
+#sub{position:fixed;left:50%;bottom:110px;transform:translateX(-50%);width:min(700px,90%);background:rgba(0,0,0,.72);color:#fff;padding:14px 18px;border-radius:10px;display:none;font-size:18px;text-align:center}
+#sub b{display:block;color:#ffd54f;margin-bottom:4px;font-size:14px}
+.btn{position:fixed;width:84px;height:84px;border-radius:50%;background:rgba(255,255,255,.8);color:#222;font-weight:bold;font-size:14px;border:0;z-index:5}
+.btn:active{background:#ffd54f}
+#jump{right:20px;bottom:30px}
+#kick{right:116px;bottom:70px}
+#act{right:20px;bottom:150px;background:rgba(120,200,255,.85)}
+.ring{position:fixed;width:120px;height:120px;margin:-60px 0 0 -60px;border-radius:50%;border:3px solid rgba(255,255,255,.5);display:none;pointer-events:none}
+.knob{position:absolute;left:36px;top:36px;width:48px;height:48px;border-radius:50%;background:rgba(255,255,255,.6)}
+</style>
+</head>
+<body>
+<div id="rot">Поверни телефон горизонтально</div>
+<div id="hud">Тяни экран справа — камера. Слева — джойстик.</div>
+<div id="prompt">E / «Действие» — поговорить</div>
+<div id="sub"></div>
+<div class="ring" id="ring"><div class="knob" id="knob"></div></div>
+<button class="btn" id="act">Действие</button>
+<button class="btn" id="kick">Удар</button>
+<button class="btn" id="jump">Прыжок</button>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const sub=$('sub'),prm=$('prompt'),ring=$('ring'),knob=$('knob');
+const P=32,N=6,RC=k=>k*P+28,rnd=n=>Math.floor(Math.random()*n),clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const SPEED=3.4;
+let yaw=0,pitch=.35,dist=4.5,busy=false,cut=false,cutPair=null,tasks=[],nearest=null;
+const keys={},stick={on:false,id:null,ox:0,oy:0,dx:0,dy:0},drag={id:null,x:0,y:0};
+
+// ---------- сцена ----------
+const scene=new THREE.Scene();
+scene.background=new THREE.Color(0xa9cdea);
+scene.fog=new THREE.Fog(0xa9cdea,70,280);
+const cam=new THREE.PerspectiveCamera(60,innerWidth/innerHeight,.1,500);
+const ren=new THREE.WebGLRenderer({antialias:true});
+ren.setPixelRatio(Math.min(devicePixelRatio,2));
+ren.setSize(innerWidth,innerHeight);
+ren.shadowMap.enabled=true;
+ren.shadowMap.type=THREE.PCFSoftShadowMap;
+ren.outputEncoding=THREE.sRGBEncoding;
+ren.toneMapping=THREE.ACESFilmicToneMapping;
+document.body.appendChild(ren.domElement);
+addEventListener('resize',()=>{cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix();ren.setSize(innerWidth,innerHeight);});
+
+scene.add(new THREE.HemisphereLight(0xdde9ff,0x445533,.8));
+const sun=new THREE.DirectionalLight(0xfff4e0,1.3);
+sun.position.set(130,90,120);sun.castShadow=true;
+sun.shadow.mapSize.set(2048,2048);
+const sc=sun.shadow.camera;sc.left=-150;sc.right=150;sc.top=150;sc.bottom=-150;sc.far=400;sc.updateProjectionMatrix();
+sun.target.position.set(60,0,60);scene.add(sun,sun.target);
+
+const ground=new THREE.Mesh(new THREE.PlaneGeometry(700,700),new THREE.MeshStandardMaterial({color:0x44484e,roughness:1}));
+ground.rotation.x=-Math.PI/2;ground.position.set(60,0,60);ground.receiveShadow=true;scene.add(ground);
+
+const cv2=document.createElement('canvas');cv2.width=64;cv2.height=64;
+const g2=cv2.getContext('2d');g2.fillStyle='#c9d6df';g2.fillRect(0,0,64,64);
+g2.fillStyle='#3b4a5a';g2.fillRect(8,8,20,24);g2.fillRect(36,8,20,24);g2.fillRect(8,40,20,16);g2.fillRect(36,40,20,16);
+const winMap=new THREE.CanvasTexture(cv2);winMap.wrapS=winMap.wrapT=THREE.RepeatWrapping;winMap.repeat.set(2,3);
+
+const colliders=[];
+const boxMesh=(w,h,d,mat,x,y,z,col=true)=>{
+  const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),mat);
+  m.position.set(x,y,z);m.castShadow=m.receiveShadow=true;scene.add(m);
+  if(col)colliders.push({x0:x-w/2,x1:x+w/2,z0:z-d/2,z1:z+d/2});
+  return m;
+};
+
+// город
+for(let i=0;i<N;i++)for(let j=0;j<N;j++){
+  const x0=i*P,z0=j*P;
+  const sw=new THREE.Mesh(new THREE.PlaneGeometry(24,24),new THREE.MeshStandardMaterial({color:0xb3afa4}));
+  sw.rotation.x=-Math.PI/2;sw.position.set(x0+12,.02,z0+12);sw.receiveShadow=true;scene.add(sw);
+  if(Math.random()<.9){
+    const h=8+Math.random()*26;
+    const mat=new THREE.MeshStandardMaterial({map:winMap,color:new THREE.Color().setHSL(Math.random(),.15,.6+Math.random()*.2)});
+    boxMesh(16,h,16,mat,x0+12,h/2,z0+12);
+  }
+}
+
+// тюрьма (x -50..-30, z 55..105), ворота на z 75..85
+const wallMat=new THREE.MeshStandardMaterial({color:0x8a8a8a,roughness:.9});
+boxMesh(20,6,3,wallMat,-40,3,56.5);
+boxMesh(20,6,3,wallMat,-40,3,103.5);
+boxMesh(3,6,50,wallMat,-48.5,3,80);
+boxMesh(3,6,20,wallMat,-31.5,3,65);
+boxMesh(3,6,20,wallMat,-31.5,3,95);
+boxMesh(20,8,.6,new THREE.MeshStandardMaterial({color:0x6b6b6b}),-40,4,79.3,false);
+// внутренний двор тюрьмы
+const yard=new THREE.Mesh(new THREE.PlaneGeometry(20,50),new THREE.MeshStandardMaterial({color:0x7d7a72}));
+yard.rotation.x=-Math.PI/2;yard.position.set(-40,.03,80);yard.receiveShadow=true;scene.add(yard);
+
+// полицейская машина
+function car(color){
+  const g=new THREE.Group();
+  const M=c=>new THREE.MeshStandardMaterial({color:c,roughness:.4,metalness:.3});
+  const add=(w,h,d,c,x,y,z)=>{const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),M(c));m.position.set(x,y,z);m.castShadow=true;g.add(m);};
+  add(1.9,.7,4.2,color,0,.6,0);
+  add(1.7,.6,2.2,0x222a33,0,1.2,-.2);
+  add(.5,.15,.3,0x2255ff,-.35,1.55,-.2);
+  add(.5,.15,.3,0xff2222,.35,1.55,-.2);
+  for(const [x,z] of [[-.95,1.4],[.95,1.4],[-.95,-1.4],[.95,-1.4]])add(.25,.5,.5,0x111111,x,.3,z);
+  return g;
+}
+
+// ---------- персонажи ----------
+function labelTex(txt){
+  const c=document.createElement('canvas');c.width=256;c.height=96;
+  const x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,256,96);
+  x.fillStyle='#d32f2f';x.font='bold 70px sans-serif';x.textAlign='center';x.textBaseline='middle';
+  x.fillText(txt,128,50);
+  return new THREE.CanvasTexture(c);
+}
+function human(shirt,pants,label,cap){
+  const g=new THREE.Group();g.rotation.order='YXZ';
+  const M=c=>new THREE.MeshStandardMaterial({color:c,roughness:.75});
+  const box=(w,h,d,c,x,y,z)=>{const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),M(c));m.position.set(x,y,z);m.castShadow=true;return m;};
+  const body=box(.46,.62,.26,shirt,0,1.15,0);
+  const head=new THREE.Mesh(new THREE.SphereGeometry(.16,20,16),M(0xe0b08a));
+  head.position.y=1.66;head.castShadow=true;
+  const hair=new THREE.Mesh(new THREE.SphereGeometry(.165,20,12,0,Math.PI*2,0,Math.PI/2.3),M(0x2a1d14));
+  hair.position.y=1.68;
+  if(label){
+    const lab=new THREE.Mesh(new THREE.PlaneGeometry(.26,.1),new THREE.MeshBasicMaterial({map:labelTex(label)}));
+    lab.position.set(0,.06,.165);head.add(lab);
+  }
+  const mkArm=x=>{const p=new THREE.Group();p.position.set(x,1.4,0);p.add(box(.14,.6,.14,shirt,0,-.27,0));return p;};
+  const mkLeg=x=>{const p=new THREE.Group();p.position.set(x,.85,0);p.add(box(.17,.8,.18,pants,0,-.4,0));return p;};
+  const armR=mkArm(-.3),armL=mkArm(.3),legR=mkLeg(-.12),legL=mkLeg(.12);
+  g.add(body,head,hair,armR,armL,legR,legL);
+  if(cap){g.add(box(.34,.1,.3,0x111111,0,1.8,0));g.add(box(.3,.03,.14,0x111111,0,1.76,.2));}
+  return {g,body,armR,armL,legR,legL,walkT:0,moving:false,dancing:false,dT:0,kickT:-1,holding:false,vy:0};
+}
+function randColor(){return new THREE.Color().setHSL(Math.random(),.5,.5).getHex();}
+
+const hero=human(0x1e88e5,0x2b2b2b,'ЛОХ');
+hero.g.position.set(-42,0,80);hero.g.rotation.y=Math.PI/2;scene.add(hero.g);
+
+const cop1=human(0x1a2a4a,0x111111,null,true),cop2=human(0x1a2a4a,0x111111,null,true);
+cop1.g.position.set(-42,0,79.2);cop2.g.position.set(-42,0,80.8);
+cop1.g.rotation.y=cop2.g.rotation.y=Math.PI/2;
+scene.add(cop1.g,cop2.g);
+
+// цель: человек в красной куртке на остановке, стоит на месте
+const target={c:human(0xd32f2f,0x222222),frozen:false,down:false,dead:false,fixed:true,isTarget:true,path:[]};
+target.c.g.position.set(RC(1),0,RC(0));scene.add(target.c.g);
+
+const npcs=[target];
+for(let i=0;i<13;i++){
+  const c=human(randColor(),0x2d3446);
+  c.g.position.set(RC(rnd(N)),0,RC(rnd(N)));scene.add(c.g);
+  npcs.push({c,path:[],frozen:false,down:false,dead:false,fixed:false,isTarget:false});
+}
+
+// ---------- утилиты ----------
+function run(f){return new Promise(r=>tasks.push(dt=>{if(f(dt)){r();return true;}return false;}));}
+function wait(s){let t=0;return run(dt=>(t+=dt)>=s);}
+function tween(rot,to,dur){const from=rot.x;let t=0;return run(dt=>{t+=dt/dur;rot.x=from+(to-from)*Math.min(t,1);return t>=1;});}
+function moveStep(c,tx,tz,sp,dt){
+  const p=c.g.position,dx=tx-p.x,dz=tz-p.z,d=Math.hypot(dx,dz);
+  if(d<.05){c.moving=false;return true;}
+  const s=Math.min(d,sp*dt);
+  p.x+=dx/d*s;p.z+=dz/d*s;
+  c.g.rotation.y=Math.atan2(dx,dz);
+  c.moving=true;c.walkT+=dt;
+  return false;
+}
+function goTo(c,tx,tz,sp=2.6){return run(dt=>moveStep(c,tx,tz,sp,dt));}
+function pushOut(e,r){
+  for(const b of colliders){
+    const nx=clamp(e.x,b.x0,b.x1),nz=clamp(e.z,b.z0,b.z1);
+    const dx=e.x-nx,dz=e.z-nz,d2=dx*dx+dz*dz;
+    if(d2<r*r&&d2>0){const d=Math.sqrt(d2),k=(r-d)/d;e.x+=dx*k;e.z+=dz*k;}
+  }
+}
+async function say(name,text,ms){
+  sub.innerHTML=`<b>${name}</b>${text}`;sub.style.display='block';
+  await wait(ms/1000);
+  sub.style.display='none';
+}
+
+// ---------- действия ----------
+function jump(){if(!busy&&hero.g.position.y<=0.001){hero.vy=7.5;hero.dancing=false;}}
+function kick(){
+  if(hero.kickT>=0)return run(()=>hero.kickT<0);
+  hero.kickT=0;hero.dancing=false;
+  return run(()=>hero.kickT<0);
+}
+function findNear(){
+  if(target.dead||target.frozen)return null;
+  const h=hero.g.position,p=target.c.g.position;
+  return Math.hypot(p.x-h.x,p.z-h.z)<2.4?target:null;
+}
+
+// сцена с полицией на выходе из тюрьмы
+async function intro(){
+  busy=true;cut=true;cutPair=[hero.g,cop1.g];
+  hero.holding=cop1.holding=cop2.holding=true;
+  await Promise.all([goTo(hero,-18,80,3),goTo(cop1,-18,79.2,3),goTo(cop2,-18,80.8,3)]);
+  hero.g.rotation.y=cop1.g.rotation.y=cop2.g.rotation.y=Math.PI/2;
+  await say('Полицейский','Пошёл. И чтоб я тебя тут больше не видел.',2600);
+  hero.holding=cop1.holding=cop2.holding=false;
+  await Promise.all([goTo(cop1,-12,66.5,3),goTo(cop2,-12,65.5,3)]);
+  scene.remove(cop1.g,cop2.g);
+  const pd=car(0xf5f5f5);
+  pd.position.set(-12,0,66);scene.add(pd);
+  cutPair=[hero.g,pd];
+  const carObj={g:pd,walkT:0,moving:false};
+  await run(dt=>{moveStep(carObj,-12,-40,12,dt);return pd.position.z<=-40;});
+  scene.remove(pd);
+  cut=false;busy=false;
+  yaw=Math.atan2(cam.position.x-hero.g.position.x,cam.position.z-hero.g.position.z);
+}
+
+// сценка с одним человеком (финальная)
+async function cutscene(n){
+  busy=true;cut=true;cutPair=[hero.g,n.c.g];n.frozen=true;n.c.moving=false;
+  const h=hero.g.position,q=n.c.g.position;
+  const dx=q.x-h.x,dz=q.z-h.z,d=Math.hypot(dx,dz)||1;
+  await goTo(hero,q.x-dx/d*0.9,q.z-dz/d*0.9);
+  hero.g.rotation.y=Math.atan2(q.x-h.x,q.z-h.z);
+  n.c.g.rotation.y=Math.atan2(h.x-q.x,h.z-q.z);
+  await wait(.4);
+  await say('Прохожий','Лошара.',2000);
+  await say('Герой','Твоей семье уже пиздец.',2200);
+  await kick();
+  await kick();
+  n.down=true;n.dead=true;
+  await tween(n.c.g.rotation,-Math.PI/2,.4);
+  hero.dancing=true;hero.dT=0;
+  await wait(4);
+  hero.dancing=false;
+  cut=false;busy=false;cutPair=null;
+  yaw=Math.atan2(cam.position.x-h.x,cam.position.z-h.z);
+}
+
+// ---------- анимация ----------
+function animate(c,dt){
+  if(c.dancing){
+    c.dT+=dt;const t=c.dT;
+    c.body.rotation.y=Math.sin(t*6)*.25;
+    c.armR.rotation.set(-2.5+.2*Math.sin(t*6),0,.4);
+    c.armL.rotation.set(0,0,-1.5);
+    c.legL.rotation.x=0;c.legR.rotation.x=0;
+    return;
+  }
+  c.body.rotation.y=0;
+  c.armL.rotation.z=0;c.armR.rotation.z=0;
+  const sw=c.moving?Math.sin(c.walkT*8)*.6:0;
+  c.legL.rotation.x=sw;c.legR.rotation.x=-sw;
+  if(c.holding){c.armL.rotation.x=-.9;c.armR.rotation.x=-.9;}
+  else{c.armL.rotation.x=-sw;c.armR.rotation.x=sw;}
+  if(c.kickT>=0){
+    c.kickT+=dt;
+    const p=c.kickT/.35;
+    if(p>=1)c.kickT=-1;
+    else c.legR.rotation.x=-1.4*Math.sin(Math.PI*p);
+  }
+}
+
+// прохожие: случайно ходят, при приближении героя убегают
+function npcWalk(n,dt){
+  const h=hero.g.position,p=n.c.g.position;
+  const dx=p.x-h.x,dz=p.z-h.z,d=Math.hypot(dx,dz);
+  if(!busy&&d<4.5&&d>0.01){
+    p.x+=dx/d*3.2*dt;p.z+=dz/d*3.2*dt;
+    n.c.g.rotation.y=Math.atan2(dx,dz);
+    n.c.moving=true;n.c.walkT+=dt;n.path=[];
+    pushOut(p,.3);
+    return;
+  }
+  if(n.fixed)return;
+  if(!n.path.length){
+    const a=RC(rnd(N)),b=RC(rnd(N)),z=p.z;
+    n.path=[[a,z],[a,b]];
+  }
+  const [tx,tz]=n.path[0];
+  if(moveStep(n.c,tx,tz,1.4,dt))n.path.shift();
+}
+
+// ---------- обновление ----------
+function update(dt){
+  hero.moving=false;
+  if(!busy){
+    let mx=stick.dx,my=stick.dy;
+    if(keys.arrowleft||keys.a)mx-=1;
+    if(keys.arrowright||keys.d)mx+=1;
+    if(keys.arrowup||keys.w)my-=1;
+    if(keys.arrowdown||keys.s)my+=1;
+    const len=Math.hypot(mx,my);
+    if(len>1){mx/=len;my/=len;}
+    if(len>.15){
+      const fx=-Math.sin(yaw),fz=-Math.cos(yaw),rx=Math.cos(yaw),rz=-Math.sin(yaw);
+      const dx=rx*mx+fx*(-my),dz=rz*mx+fz*(-my),dl=Math.hypot(dx,dz)||1;
+      hero.g.position.x+=dx/dl*SPEED*dt*Math.min(len,1);
+      hero.g.position.z+=dz/dl*SPEED*dt*Math.min(len,1);
+      hero.g.rotation.y=Math.atan2(dx,dz);
+      hero.moving=true;hero.walkT+=dt;hero.dancing=false;
+    }
+  }
+  const p=hero.g.position;
+  pushOut(p,.35);
+  p.x=clamp(p.x,-70,190);p.z=clamp(p.z,2,190);
+  hero.vy-=22*dt;
+  p.y+=hero.vy*dt;
+  if(p.y<=0){p.y=0;hero.vy=0;}
+}
+
+function camUpdate(){
+  const h=hero.g.position;
+  if(cut&&cutPair){
+    const a=cutPair[0].position,b=cutPair[1].position;
+    const mx=(a.x+b.x)/2,mz=(a.z+b.z)/2;
+    let sx=-(b.z-a.z),sz=b.x-a.x;
+    const l=Math.hypot(sx,sz)||1;sx=sx/l*4.2;sz=sz/l*4.2;
+    cam.position.lerp(new THREE.Vector3(mx+sx,1.8,mz+sz),.06);
+    cam.lookAt(mx,1.2,mz);
+  }else{
+    const ty=h.y+1.4;
+    cam.position.set(h.x+Math.sin(yaw)*Math.cos(pitch)*dist,ty+Math.sin(pitch)*dist,h.z+Math.cos(yaw)*Math.cos(pitch)*dist);
+    cam.lookAt(h.x,ty,h.z);
+  }
+}
+
+// ---------- ввод ----------
+const cvEl=ren.domElement;
+cvEl.addEventListener('pointerdown',e=>{
+  try{screen.orientation.lock('landscape').catch(()=>{});}catch(_){}
+  if(!stick.on&&e.clientX<innerWidth*0.4&&e.clientY>innerHeight*0.25){
+    stick.on=true;stick.id=e.pointerId;stick.ox=e.clientX;stick.oy=e.clientY;stick.dx=stick.dy=0;
+    ring.style.display='block';ring.style.left=stick.ox+'px';ring.style.top=stick.oy+'px';
+  }else if(drag.id===null){
+    drag.id=e.pointerId;drag.x=e.clientX;drag.y=e.clientY;
+  }
+});
+addEventListener('pointermove',e=>{
+  if(stick.on&&e.pointerId===stick.id){
+    const x=e.clientX-stick.ox,y=e.clientY-stick.oy,d=Math.hypot(x,y);
+    const m=Math.min(d,60)/60;
+    stick.dx=d?x/d*m:0;stick.dy=d?y/d*m:0;
+    knob.style.transform=`translate(${stick.dx*60}px,${stick.dy*60}px)`;
+  }
+  if(drag.id===e.pointerId){
+    yaw-=(e.clientX-drag.x)*.006;
+    pitch=clamp(pitch+(e.clientY-drag.y)*.004,.1,1.2);
+    drag.x=e.clientX;drag.y=e.clientY;
+  }
+});
+const endPtr=e=>{
+  if(e.pointerId===stick.id){stick.on=false;stick.dx=stick.dy=0;ring.style.display='none';}
+  if(e.pointerId===drag.id)drag.id=null;
+};
+addEventListener('pointerup',endPtr);
+addEventListener('pointercancel',endPtr);
+
+addEventListener('keydown',e=>{
+  const k=e.key.toLowerCase();
+  keys[k]=true;
+  if(e.repeat)return;
+  if(k===' '){e.preventDefault();jump();}
+  else if(k==='f')kick();
+  else if(k==='e')doAct();
+  else if(k==='g'&&!busy){hero.dancing=!hero.dancing;hero.dT=0;}
+});
+addEventListener('keyup',e=>{keys[e.key.toLowerCase()]=false;});
+
+function doAct(){
+  if(busy)return;
+  if(nearest){cutscene(nearest);return;}
+  hero.dancing=!hero.dancing;hero.dT=0;
+}
+$('jump').addEventListener('pointerdown',e=>{e.preventDefault();jump();});
+$('kick').addEventListener('pointerdown',e=>{e.preventDefault();kick();});
+$('act').addEventListener('pointerdown',e=>{e.preventDefault();doAct();});
+
+// ---------- цикл ----------
+let last=performance.now();
+function loop(now){
+  const dt=Math.min((now-last)/1000,.05);last=now;
+  update(dt);
+  tasks=tasks.filter(t=>!t(dt));
+  for(const n of npcs)if(!n.frozen&&!n.down)npcWalk(n,dt);
+  animate(hero,dt);
+  animate(cop1,dt);animate(cop2,dt);
+  for(const n of npcs)animate(n.c,dt);
+  camUpdate();
+  nearest=busy?null:findNear();
+  prm.style.display=nearest?'block':'none';
+  ren.render(scene,cam);
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+// старт: сцена выхода из тюрьмы
+setTimeout(()=>{intro();},800);
+</script>
+</body>
+</html>
